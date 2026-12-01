@@ -23,17 +23,22 @@ class Model:
     dims: int | None = None  # embeddings: numbers per vector
     reasoning: bool = False  # thinks before answering: needs room (max_tokens) or it can answer nothing
     blurb: str = ""
+    # Cloudflare's own meter (neurons per million tokens): what counts against the free daily allowance
+    neurons_in_per_m: int = 0
+    neurons_out_per_m: int = 0
 
 
 MODELS: dict[str, Model] = {m.name: m for m in (
     Model("gpt-oss-20b", "chat", "cloudflare", "@cf/openai/gpt-oss-20b", 1_190, 3_560, reasoning=True,
-          blurb="Fast and cheap. Good for most RAG answers and support bots."),
+          blurb="Fast and cheap. Good for most RAG answers and support bots.",
+          neurons_in_per_m=9_091, neurons_out_per_m=27_273),
     Model("gpt-oss-120b", "chat", "cloudflare", "@cf/openai/gpt-oss-120b", 4_160, 8_910, reasoning=True,
-          blurb="Smarter. Long documents and questions that need reasoning."),
+          blurb="Smarter. Long documents and questions that need reasoning.",
+          neurons_in_per_m=31_819, neurons_out_per_m=68_182),
     Model("bge-base-en-v1.5", "embedding", "cloudflare", "@cf/baai/bge-base-en-v1.5", 790, dims=768,
-          blurb="English text, 768 numbers per vector."),
+          blurb="English text, 768 numbers per vector.", neurons_in_per_m=6_058),
     Model("bge-m3", "embedding", "cloudflare", "@cf/baai/bge-m3", 143, dims=1024,
-          blurb="Many languages (Hindi, Marathi, Tamil…), 1,024 numbers per vector."),
+          blurb="Many languages (Hindi, Marathi, Tamil…), 1,024 numbers per vector.", neurons_in_per_m=1_075),
     # Bedrock (Claude 5.5 runs only on the global route from Mumbai: prompts may be processed outside India)
     Model("claude-haiku-5-5", "chat", "bedrock", "global.anthropic.claude-haiku-5-5", 1_188, 5_938,
           blurb="Claude Haiku 5.5: fast, careful answers that stick to your documents."),
@@ -75,12 +80,20 @@ def cost_millipaise(model: Model, tokens_in: int, tokens_out: int = 0) -> int:
     return max(1, -(-total // 1_000)) if total else 0
 
 
-def public_list() -> list[dict]:
-    """GET /v1/models: OpenAI's list shape, plus what a model is for and its price in rupees."""
+def neurons(model: Model, tokens_in: int, tokens_out: int = 0) -> int:
+    """Cloudflare neurons a request used (rounded up): what the free daily allowance counts."""
+    total = tokens_in * model.neurons_in_per_m + tokens_out * model.neurons_out_per_m
+    return -(-total // 1_000_000) if total else 0
+
+
+def public_list(providers: set[str] | None = None) -> list[dict]:
+    """GET /v1/models: OpenAI's list shape, plus what a model is for and its price in rupees. Only models whose
+    provider is switched on (all when providers is None)."""
+    shown = {m.name: m for m in MODELS.values() if providers is None or m.provider in providers}
     out = [{"id": m.name, "object": "model", "owned_by": "deploykar", "type": m.kind, "description": m.blurb,
             "price_inr_per_million_tokens": {"input": m.in_paise_per_m / 100,
                                              **({"output": m.out_paise_per_m / 100} if m.kind == "chat" else {})},
-            **({"dimensions": m.dims} if m.dims else {})} for m in MODELS.values()]
+            **({"dimensions": m.dims} if m.dims else {})} for m in shown.values()]
     out += [{"id": alias, "object": "model", "owned_by": "deploykar", "alias_of": target}
-            for alias, target in ALIASES.items()]
+            for alias, target in ALIASES.items() if target in shown]
     return out

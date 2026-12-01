@@ -11,11 +11,18 @@ class Settings(BaseSettings):
 
     AI_DOMAIN: str = "ai.deploykar.tech"
     AWS_REGION: str = "ap-south-1"  # Bedrock (credentials from the pod's IAM role)
-    BEDROCK_ENABLED: bool = True
+    # Bedrock bills AWS per request: off until customers pay for AI (2026-12-01). Claude also needs Anthropic's
+    # use-case form before it answers.
+    BEDROCK_ENABLED: bool = False
 
     # Cloudflare Workers AI (open models). Never shown to customers.
     CF_AI_ACCOUNT_ID: str = ""
     CF_AI_TOKEN: str = ""
+    # Workers AI's free allowance is 10,000 neurons a day for the whole Cloudflare account, shared with deploypilot
+    # (its CF_DAILY_NEURONS) and the dev gateway; the Free plan refuses beyond it, Workers Paid would bill it (not
+    # covered by the startup credits). Over a cap the gateway answers DAILY_LIMIT instead of calling Cloudflare.
+    CF_DAILY_NEURONS: int = 3_000       # this gateway, all AI cards together
+    CF_CARD_DAILY_NEURONS: int = 1_000  # one AI card
 
     TOKEN_CACHE_SECONDS: int = 60
     UNKNOWN_TOKEN_CACHE_SECONDS: int = 10
