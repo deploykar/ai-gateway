@@ -5,9 +5,12 @@ Keys (deploy-api drops aigw:tok:* when a key is rotated or a card deleted, and r
   aigw:rl:{ai_id}:{minute}       requests in that minute
   aigw:use:{ai_id}:{period}      hash: requests, tokens_in, tokens_out, cost_mp (thousandths of a paisa)
   aigw:dirty                     set of "ai_id|period|user|team" waiting to be saved to Postgres
+  aigw:cf:{YYYYMMDD}             Cloudflare neurons this gateway used today (all cards)
+  aigw:cfc:{ai_id}:{YYYYMMDD}    Cloudflare neurons one card used today
 
 If Redis is down the gateway keeps serving (keys straight from Postgres; the rate limit is skipped; the budget is
-checked against Postgres) and logs it.
+checked against Postgres) and logs it. Cloudflare models are the exception: without the daily counters they're
+refused for a moment, because going over the free allowance is what must never happen.
 """
 
 import json
@@ -35,9 +38,48 @@ def rupees(paise: int) -> str:
 
 
 class Quota:
-    def __init__(self, redis: Redis, store: Store, token_ttl: int, unknown_ttl: int, per_minute: int):
+    def __init__(self, redis: Redis, store: Store, token_ttl: int, unknown_ttl: int, per_minute: int,
+                 free_daily: int = 3_000, free_card_daily: int = 1_000):
         self.redis, self.store = redis, store
         self.token_ttl, self.unknown_ttl, self.per_minute = token_ttl, unknown_ttl, per_minute
+        self.free_daily, self.free_card_daily = free_daily, free_card_daily
+
+    # ─── Cloudflare's free daily allowance ──────────────────────────
+
+    @staticmethod
+    def _today() -> tuple[str, int]:
+        now = datetime.now(timezone.utc)
+        return now.strftime("%Y%m%d"), 86_400 - (now.hour * 3600 + now.minute * 60 + now.second)
+
+    async def check_free_ai(self, record: AIRecord):
+        """Refuse a Cloudflare model once today's share of the free allowance is used (all cards, or this card)."""
+        day, left = self._today()
+        try:
+            used_all, used_card = await self.redis.mget(f"aigw:cf:{day}", f"aigw:cfc:{record.ai_id}:{day}")
+        except RedisError as e:
+            log.warning("free-AI check failed (redis), refusing: %s", e)
+            raise GatewayError(503, "UPSTREAM_BUSY", "AI is briefly unavailable. Retry in a few seconds.",
+                               {"Retry-After": "5"})
+        retry = {"Retry-After": str(left)}
+        if int(used_all or 0) >= self.free_daily:
+            raise GatewayError(429, "DAILY_LIMIT", "Today's free AI is used up. It resets at 00:00 UTC (05:30 IST).",
+                               retry)
+        if int(used_card or 0) >= self.free_card_daily:
+            raise GatewayError(429, "DAILY_LIMIT", "This AI card has used its free AI for today. It resets at "
+                                                   "00:00 UTC (05:30 IST).", retry)
+
+    async def add_free_ai(self, record: AIRecord, neurons: int):
+        if neurons <= 0:
+            return
+        day, _ = self._today()
+        try:
+            pipe = self.redis.pipeline()
+            for key in (f"aigw:cf:{day}", f"aigw:cfc:{record.ai_id}:{day}"):
+                pipe.incrby(key, neurons)
+                pipe.expire(key, 2 * 86_400)
+            await pipe.execute()
+        except RedisError as e:
+            log.error("free-AI use not counted (redis): ai=%s neurons=%s err=%s", record.ai_id, neurons, e)
 
     async def resolve(self, token_hash: str) -> AIRecord:
         key = f"aigw:tok:{token_hash}"

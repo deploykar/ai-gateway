@@ -160,7 +160,8 @@ def create_app(settings: Settings | None = None, *, store=None, redis=None, prov
             else:
                 state.providers = providers
             state.quota = Quota(state.redis, state.store, settings.TOKEN_CACHE_SECONDS,
-                                settings.UNKNOWN_TOKEN_CACHE_SECONDS, settings.REQUESTS_PER_MINUTE)
+                                settings.UNKNOWN_TOKEN_CACHE_SECONDS, settings.REQUESTS_PER_MINUTE,
+                                settings.CF_DAILY_NEURONS, settings.CF_CARD_DAILY_NEURONS)
 
             async def flush_loop():
                 while True:
@@ -218,24 +219,31 @@ def create_app(settings: Settings | None = None, *, store=None, redis=None, prov
         await state.quota.check_rate(record)
         return record
 
-    def provider_for(request: Request, model: catalog.Model):
-        provider = request.app.state.providers.get(model.provider)
-        if provider is None or not getattr(provider, "configured", True):
+    def available(request: Request) -> set[str]:
+        return {name for name, p in request.app.state.providers.items() if getattr(p, "configured", True)}
+
+    async def provider_for(request: Request, record: AIRecord, model: catalog.Model):
+        """The provider for a model that may be used now; Cloudflare models also need today's free allowance."""
+        if model.provider not in available(request):
             raise GatewayError(503, "MODEL_UNAVAILABLE", f"{model.name} isn't available right now. Try another "
                                                          f"model, or retry later.")
-        return provider
+        if model.provider == "cloudflare":
+            await request.app.state.quota.check_free_ai(record)
+        return request.app.state.providers[model.provider]
 
     async def charge(request: Request, record: AIRecord, model: catalog.Model, tokens_in: int, tokens_out: int):
         TOKENS.labels(model.name, "in").inc(tokens_in)
         TOKENS.labels(model.name, "out").inc(tokens_out)
         await request.app.state.quota.record_usage(record, tokens_in, tokens_out,
                                                    catalog.cost_millipaise(model, tokens_in, tokens_out))
+        if model.provider == "cloudflare":
+            await request.app.state.quota.add_free_ai(record, catalog.neurons(model, tokens_in, tokens_out))
 
     api = APIRouter(prefix="/v1")
 
     @api.get("/models")
-    async def list_models(_: AIRecord = Depends(card)):
-        return {"object": "list", "data": catalog.public_list()}
+    async def list_models(request: Request, _: AIRecord = Depends(card)):
+        return {"object": "list", "data": catalog.public_list(available(request))}
 
     @api.post("/chat/completions")
     async def chat_completions(request: Request, record: AIRecord = Depends(card)):
@@ -249,7 +257,7 @@ def create_app(settings: Settings | None = None, *, store=None, redis=None, prov
                                                                       for m in messages):
             raise _invalid("messages: a non-empty list of {role, content} objects is needed.")
         await request.app.state.quota.check_budget(record)
-        provider = provider_for(request, model)
+        provider = await provider_for(request, record, model)
 
         out = {k: v for k, v in body.items() if k in CHAT_FIELDS}
         max_tokens = body.get("max_completion_tokens") or out.get("max_tokens")
@@ -321,7 +329,7 @@ def create_app(settings: Settings | None = None, *, store=None, redis=None, prov
         if encoding not in ("float", "base64"):
             raise _invalid('encoding_format must be "float" or "base64".')
         await request.app.state.quota.check_budget(record)
-        provider = provider_for(request, model)
+        provider = await provider_for(request, record, model)
 
         request_body = {"model": model.upstream, "input": items}
         if model.dims:

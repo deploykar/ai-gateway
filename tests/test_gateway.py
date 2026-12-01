@@ -26,7 +26,8 @@ def world():
     store, provider = FakeStore(), FakeProvider()
     store.cards[hashlib.sha256(KEY.encode()).hexdigest()] = CARD
     redis = fakeredis.FakeAsyncRedis(decode_responses=True)
-    settings = Settings(DATABASE_URL="postgresql://unused", REQUESTS_PER_MINUTE=50, USAGE_FLUSH_SECONDS=3600)
+    settings = Settings(DATABASE_URL="postgresql://unused", REQUESTS_PER_MINUTE=50, USAGE_FLUSH_SECONDS=3600,
+                        CF_DAILY_NEURONS=10**9, CF_CARD_DAILY_NEURONS=10**9)
     app = create_app(settings, store=store, redis=redis, providers={"cloudflare": provider})
     with TestClient(app, base_url="https://ai.deploykar.tech") as client:
         client.store, client.provider, client.redis, client.app_ = store, provider, redis, app
