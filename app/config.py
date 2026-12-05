@@ -24,6 +24,17 @@ class Settings(BaseSettings):
     CF_DAILY_NEURONS: int = 3_000       # this gateway, all AI cards together
     CF_CARD_DAILY_NEURONS: int = 1_000  # one AI card
 
+    # Vector store (/v1/vectors) on Cloudflare Vectorize, inside its Free plan, whose limits are for the whole
+    # account (prod + dev): 5M stored dimensions, 30M queried dimensions a month ((queries + stored vectors) x
+    # dimensions), 100 indexes. This environment's share:
+    CF_VECTORIZE_TOKEN: str = ""
+    VECTORIZE_PREFIX: str = "dk-"            # index names; "dev-" on dev
+    VECTOR_STORED_DIMS: int = 3_500_000      # all cards' stored vectors x their dimensions
+    VECTORS_PER_CARD: int = 1_000
+    VECTOR_QUERIES_PER_DAY: int = 600        # all cards
+    VECTOR_STORES: int = 20                  # indexes (one per card that stored something)
+    VECTOR_RECONCILE_SECONDS: int = 600      # drop the stores of deleted cards, recount stored dimensions
+
     TOKEN_CACHE_SECONDS: int = 60
     UNKNOWN_TOKEN_CACHE_SECONDS: int = 10
     USAGE_FLUSH_SECONDS: int = 30

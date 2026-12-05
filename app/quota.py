@@ -7,6 +7,8 @@ Keys (deploy-api drops aigw:tok:* when a key is rotated or a card deleted, and r
   aigw:dirty                     set of "ai_id|period|user|team" waiting to be saved to Postgres
   aigw:cf:{YYYYMMDD}             Cloudflare neurons this gateway used today (all cards)
   aigw:cfc:{ai_id}:{YYYYMMDD}    Cloudflare neurons one card used today
+  aigw:vq:{YYYYMMDD}             vector searches this gateway ran today (all cards)
+  aigw:vec:stored                stored vector dimensions of this environment's stores (recounted every 10 min)
 
 If Redis is down the gateway keeps serving (keys straight from Postgres; the rate limit is skipped; the budget is
 checked against Postgres) and logs it. Cloudflare models are the exception: without the daily counters they're
@@ -67,6 +69,51 @@ class Quota:
         if int(used_card or 0) >= self.free_card_daily:
             raise GatewayError(429, "DAILY_LIMIT", "This AI card has used its free AI for today. It resets at "
                                                    "00:00 UTC (05:30 IST).", retry)
+
+    # ─── Vectorize's free plan ──────────────────────────────────────
+
+    async def check_vector_query(self, per_day: int):
+        day, left = self._today()
+        try:
+            used = int(await self.redis.get(f"aigw:vq:{day}") or 0)
+        except RedisError as e:
+            log.warning("vector query check failed (redis), refusing: %s", e)
+            raise GatewayError(503, "UPSTREAM_BUSY", "Vector search is briefly unavailable. Retry in a few seconds.",
+                               {"Retry-After": "5"})
+        if used >= per_day:
+            raise GatewayError(429, "DAILY_LIMIT", "Today's free vector searches are used up. They reset at "
+                                                   "00:00 UTC (05:30 IST).", {"Retry-After": str(left)})
+
+    async def add_vector_query(self):
+        day, _ = self._today()
+        try:
+            pipe = self.redis.pipeline()
+            pipe.incr(f"aigw:vq:{day}")
+            pipe.expire(f"aigw:vq:{day}", 2 * 86_400)
+            await pipe.execute()
+        except RedisError as e:
+            log.error("vector query not counted (redis): %s", e)
+
+    async def vector_stored(self) -> int | None:
+        """Stored dimensions in this environment's stores, or None when unknown (Redis down or not counted yet)."""
+        try:
+            value = await self.redis.get("aigw:vec:stored")
+        except RedisError:
+            return None
+        return None if value is None else int(value)
+
+    async def set_vector_stored(self, dims: int):
+        try:
+            await self.redis.set("aigw:vec:stored", dims, ex=3_600)
+        except RedisError as e:
+            log.error("stored vector count not saved (redis): %s", e)
+
+    async def add_vector_stored(self, dims: int):
+        try:
+            if await self.redis.exists("aigw:vec:stored"):
+                await self.redis.incrby("aigw:vec:stored", dims)
+        except RedisError as e:
+            log.error("stored vector count not updated (redis): %s", e)
 
     async def add_free_ai(self, record: AIRecord, neurons: int):
         if neurons <= 0:

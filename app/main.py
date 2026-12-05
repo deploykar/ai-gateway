@@ -36,6 +36,7 @@ from app.bedrock import Bedrock
 from app.providers import Cloudflare
 from app.quota import Quota
 from app.store import AIRecord, Store
+from app.vectorize import Vectorize
 
 log = logging.getLogger("ai-gateway")
 
@@ -50,6 +51,10 @@ CHAT_FIELDS = {"messages", "max_tokens", "temperature", "top_p", "stop", "tools"
                "stream", "seed", "frequency_penalty", "presence_penalty", "reasoning_effort"}
 MAX_EMBED_ITEMS = 256
 MAX_EMBED_CHARS = 50_000
+MAX_VECTOR_ITEMS = 100        # one upsert (each text is embedded in the same call)
+MAX_VECTOR_TEXT = 8_000       # characters, kept in the entry's metadata so a search returns it
+MAX_VECTOR_METADATA = 8_192   # bytes of JSON, text included (Vectorize allows 10 KiB)
+MAX_TOP_K = 20
 
 
 class _BodyTooLarge(Exception):
@@ -130,7 +135,8 @@ def _float32_base64(vector: list[float]) -> str:
     return base64.b64encode(array.array("f", vector).tobytes()).decode()
 
 
-def create_app(settings: Settings | None = None, *, store=None, redis=None, providers=None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, store=None, redis=None, providers=None,
+               vectorize=None) -> FastAPI:
     settings = settings or get_settings()
 
     @contextlib.asynccontextmanager
@@ -162,6 +168,38 @@ def create_app(settings: Settings | None = None, *, store=None, redis=None, prov
             state.quota = Quota(state.redis, state.store, settings.TOKEN_CACHE_SECONDS,
                                 settings.UNKNOWN_TOKEN_CACHE_SECONDS, settings.REQUESTS_PER_MINUTE,
                                 settings.CF_DAILY_NEURONS, settings.CF_CARD_DAILY_NEURONS)
+            if vectorize is None:
+                state.vectorize = Vectorize(settings.CF_AI_ACCOUNT_ID, settings.CF_VECTORIZE_TOKEN,
+                                            settings.VECTORIZE_PREFIX)
+                stack.push_async_callback(state.vectorize.aclose)
+            else:
+                state.vectorize = vectorize
+
+            async def reconcile_vectors():
+                """Drop the stores of deleted cards, then recount this environment's stored dimensions."""
+                vz = state.vectorize
+                if not vz.configured:
+                    return
+                active = await state.store.active_card_ids()
+                total = 0
+                for name in await vz.list_names():
+                    card_id = vz.card_of(name)
+                    if card_id not in active:
+                        await vz.drop_index(name)
+                        log.info("vector store of a deleted AI card dropped: %s", card_id)
+                        continue
+                    info = await vz.info(card_id) or {}
+                    total += int(info.get("vectorCount") or 0) * int(info.get("dimensions") or 0)
+                await state.quota.set_vector_stored(total)
+            state.reconcile_vectors = reconcile_vectors
+
+            async def reconcile_loop():
+                while True:
+                    try:
+                        await reconcile_vectors()
+                    except Exception as e:
+                        log.error("vector store reconcile: %s", e)
+                    await asyncio.sleep(settings.VECTOR_RECONCILE_SECONDS)
 
             async def flush_loop():
                 while True:
@@ -172,12 +210,17 @@ def create_app(settings: Settings | None = None, *, store=None, redis=None, prov
                         log.error("usage flush loop: %s", e)
 
             flusher = asyncio.create_task(flush_loop())
+            reconciler = asyncio.create_task(reconcile_loop()) if vectorize is None else None
             try:
                 yield
             finally:
                 flusher.cancel()
                 with contextlib.suppress(BaseException):
                     await flusher
+                if reconciler:
+                    reconciler.cancel()
+                    with contextlib.suppress(BaseException):
+                        await reconciler
                 with contextlib.suppress(Exception):
                     await state.quota.flush_usage()  # don't lose the last few seconds on shutdown
 
@@ -348,6 +391,171 @@ def create_app(settings: Settings | None = None, *, store=None, redis=None, prov
                 for i, r in enumerate(rows)]
         return {"object": "list", "data": data, "model": model.name,
                 "usage": {"prompt_tokens": tokens_in, "total_tokens": tokens_in}}
+
+    # ─── Vector store: Cloudflare Vectorize, one index per AI card ────────────
+
+    def vector_store(request: Request) -> Vectorize:
+        vz = request.app.state.vectorize
+        if not vz.configured:
+            raise GatewayError(503, "VECTORS_UNAVAILABLE", "The vector store isn't available right now.")
+        return vz
+
+    async def embed_for_card(request: Request, record: AIRecord, texts: list[str]) -> list[list[float]]:
+        """The texts as vectors, with the AI card's embedding model (charged and counted like /v1/embeddings)."""
+        model = catalog.resolve(None, "embedding", record.default_embedding_model)
+        if model is None:
+            raise _model_error(record.default_embedding_model, "embedding")
+        request.state.model = model.name
+        provider = await provider_for(request, record, model)
+        body = {"model": model.upstream, "input": texts}
+        if model.dims:
+            body["dimensions"] = model.dims
+        reply = await provider.embeddings(body)
+        rows = sorted(reply.get("data") or [], key=lambda d: d.get("index", 0))
+        if len(rows) != len(texts):
+            raise GatewayError(502, "UPSTREAM_ERROR", "The model didn't answer. Retry in a few seconds.")
+        usage = reply.get("usage") or {}
+        await charge(request, record, model, int(usage.get("prompt_tokens") or sum(estimate_tokens(t) for t in texts)), 0)
+        return [r["embedding"] for r in rows]
+
+    def _namespace(body: dict) -> str | None:
+        ns = body.get("namespace")
+        if ns is None or ns == "":
+            return None
+        if not isinstance(ns, str) or len(ns.encode()) > 64:
+            raise _invalid("namespace: text of up to 64 bytes.")
+        return ns
+
+    def _numbers(values, where: str) -> list[float]:
+        if not isinstance(values, list) or not values or not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                                                                   for v in values):
+            raise _invalid(f"{where}: a list of numbers is needed.")
+        return [float(v) for v in values]
+
+    @api.get("/vectors")
+    async def vectors_info(request: Request, record: AIRecord = Depends(card)):
+        info = await vector_store(request).info(record.ai_id) or {}
+        return {"vectors": int(info.get("vectorCount") or 0), "dimensions": info.get("dimensions"),
+                "limit": settings.VECTORS_PER_CARD}
+
+    @api.post("/vectors/upsert")
+    async def vectors_upsert(request: Request, record: AIRecord = Depends(card)):
+        """Add or replace entries: each {id, text or values, metadata?}. Text is embedded with the card's model and
+        kept in metadata["text"], so a search returns it. Searchable a few seconds later."""
+        vz = vector_store(request)
+        body = await _json_body(request)
+        items, namespace = body.get("items"), _namespace(body)
+        if not isinstance(items, list) or not 1 <= len(items) <= MAX_VECTOR_ITEMS:
+            raise _invalid(f"items: a list of 1 to {MAX_VECTOR_ITEMS} entries is needed.")
+        ids, rows, to_embed = set(), [], []
+        for i, item in enumerate(items):
+            if not isinstance(item, dict):
+                raise _invalid(f"items[{i}]: an object is needed.")
+            vid = item.get("id")
+            if not isinstance(vid, str) or not vid or len(vid.encode()) > 64:
+                raise _invalid(f"items[{i}].id: text of 1 to 64 bytes is needed.")
+            if vid in ids:
+                raise _invalid(f"items[{i}].id: {vid!r} is listed twice.")
+            ids.add(vid)
+            meta = item.get("metadata") or {}
+            if not isinstance(meta, dict):
+                raise _invalid(f"items[{i}].metadata: an object is needed.")
+            text = item.get("text")
+            if text is not None:
+                if not isinstance(text, str) or not text.strip() or len(text) > MAX_VECTOR_TEXT:
+                    raise _invalid(f"items[{i}].text: 1 to {MAX_VECTOR_TEXT:,} characters.")
+                meta = {**meta, "text": text}
+                to_embed.append(i)
+            elif item.get("values") is None:
+                raise _invalid(f"items[{i}]: give text (we turn it into a vector) or values.")
+            if len(json.dumps(meta).encode()) > MAX_VECTOR_METADATA:
+                raise _invalid(f"items[{i}]: metadata with text is over {MAX_VECTOR_METADATA:,} bytes.")
+            row = {"id": vid, "metadata": meta}
+            if text is None:
+                row["values"] = _numbers(item["values"], f"items[{i}].values")
+            if namespace:
+                row["namespace"] = namespace
+            rows.append(row)
+        await request.app.state.quota.check_budget(record)
+
+        info = await vz.info(record.ai_id)
+        count = int((info or {}).get("vectorCount") or 0)
+        if count + len(rows) > settings.VECTORS_PER_CARD:
+            raise GatewayError(429, "VECTOR_LIMIT", f"This AI card's vector store holds {count:,} of its "
+                                                    f"{settings.VECTORS_PER_CARD:,} entries while it's free for testing.")
+        if to_embed:
+            vectors = await embed_for_card(request, record, [rows[i]["metadata"]["text"] for i in to_embed])
+            for i, v in zip(to_embed, vectors):
+                rows[i]["values"] = v
+        sizes = {len(r["values"]) for r in rows}
+        if len(sizes) != 1:
+            raise _invalid("items: every vector must have the same size.")
+        dims = sizes.pop()
+        if info and int(info.get("dimensions") or 0) != dims:
+            raise _invalid(f"This card's vector store holds {info.get('dimensions')}-number vectors; these have {dims}. "
+                           f"Delete the store (DELETE /v1/vectors) to start again with the new size.")
+        stored = await request.app.state.quota.vector_stored()
+        if stored is None:
+            await request.app.state.reconcile_vectors()
+            stored = await request.app.state.quota.vector_stored() or 0
+        if stored + len(rows) * dims > settings.VECTOR_STORED_DIMS:
+            raise GatewayError(429, "VECTOR_LIMIT", "The free vector space for testing is full. Delete entries you no "
+                                                    "longer need, or try again later.")
+        if info is None:
+            if len(await vz.list_names()) >= settings.VECTOR_STORES:
+                raise GatewayError(429, "VECTOR_LIMIT", "No more vector stores can be made while it's free for testing.")
+            if dims < 32:
+                raise _invalid("Vectors need at least 32 numbers.")
+            await vz.create(record.ai_id, dims)
+        await vz.upsert(record.ai_id, rows)
+        await request.app.state.quota.add_vector_stored(len(rows) * dims)
+        await request.app.state.quota.record_usage(record, 0, 0, 0)
+        return {"upserted": len(rows), "dimensions": dims,
+                "note": "Searchable usually within a minute (a new store's first entries can take 2-3 minutes)."}
+
+    @api.post("/vectors/query")
+    async def vectors_query(request: Request, record: AIRecord = Depends(card)):
+        """The entries closest to a text or a vector: [{id, score, metadata}] (metadata["text"] for text entries).
+        Without namespace it searches all of the card's entries; with one, only that namespace's."""
+        vz = vector_store(request)
+        body = await _json_body(request)
+        top_k = body.get("top_k", 5)
+        if not isinstance(top_k, int) or not 1 <= top_k <= MAX_TOP_K:
+            raise _invalid(f"top_k: a whole number from 1 to {MAX_TOP_K}.")
+        if "filter" in body:
+            raise _invalid("filter isn't supported: keep separate sets of entries apart with namespace.")
+        namespace = _namespace(body)
+        text, values = body.get("text"), body.get("vector")
+        if (text is None) == (values is None):
+            raise _invalid("Give text or vector (one of them).")
+        if text is not None and (not isinstance(text, str) or not text.strip() or len(text) > MAX_VECTOR_TEXT):
+            raise _invalid(f"text: 1 to {MAX_VECTOR_TEXT:,} characters.")
+        await request.app.state.quota.check_budget(record)
+        await request.app.state.quota.check_vector_query(settings.VECTOR_QUERIES_PER_DAY)
+        vector = (await embed_for_card(request, record, [text]))[0] if text is not None else _numbers(values, "vector")
+        matches = await vz.query(record.ai_id, vector, top_k, namespace)
+        await request.app.state.quota.add_vector_query()
+        await request.app.state.quota.record_usage(record, 0, 0, 0)
+        return {"matches": [{"id": m.get("id"), "score": m.get("score"), "metadata": m.get("metadata") or {}}
+                            for m in matches]}
+
+    @api.post("/vectors/delete")
+    async def vectors_delete(request: Request, record: AIRecord = Depends(card)):
+        vz = vector_store(request)
+        body = await _json_body(request)
+        ids = body.get("ids")
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 1000 or not all(isinstance(i, str) and i for i in ids):
+            raise _invalid("ids: a list of 1 to 1,000 ids is needed.")
+        await vz.delete_ids(record.ai_id, ids)
+        return {"deleted": len(ids), "note": "Gone from searches usually within a minute."}
+
+    @api.delete("/vectors")
+    async def vectors_drop(request: Request, record: AIRecord = Depends(card)):
+        """Delete this card's whole vector store (to start again, e.g. with another embedding size)."""
+        dropped = await vector_store(request).drop(record.ai_id)
+        if dropped:
+            await request.app.state.reconcile_vectors()
+        return {"deleted": dropped}
 
     app.include_router(api)
 
