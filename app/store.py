@@ -82,6 +82,10 @@ class Store:
         await self.pool.execute(UPSERT_USAGE_SQL, ai_id, period, user_id, team_id,
                                 requests, tokens_in, tokens_out, cost_mp)
 
+    async def active_card_ids(self) -> set[str]:
+        rows = await self.pool.fetch("SELECT id::text AS id FROM ai_instances WHERE status = 'ACTIVE'")
+        return {r["id"] for r in rows}
+
     async def ping(self):
         await self.pool.fetchval("SELECT 1")
 

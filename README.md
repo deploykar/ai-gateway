@@ -39,6 +39,25 @@ Errors are `{"error": {"code", "message", "type"}}`: `UNAUTHORIZED` 401, `INVALI
 `REQUEST_TOO_LARGE` 413, `RATE_LIMITED` / `BUDGET_EXCEEDED` 429, `UPSTREAM_ERROR` 502, `UPSTREAM_BUSY` /
 `MODEL_UNAVAILABLE` 503 (retry).
 
+## Vector store (`/v1/vectors`)
+
+Each AI card can keep a vector store (Cloudflare Vectorize behind the scenes; customers never see it), made on its
+first upsert with the size of the card's embedding model. Same key as the rest of the API.
+
+| Call | What it does |
+|---|---|
+| `POST /v1/vectors/upsert` `{"items": [{"id", "text" or "values", "metadata"?}], "namespace"?}` | Add or replace up to 100 entries. Text is embedded with the card's model (counts against the daily free AI) and kept in `metadata.text` |
+| `POST /v1/vectors/query` `{"text" or "vector", "top_k"?: 1-20, "namespace"?}` | Closest entries: `{"matches": [{"id", "score", "metadata"}]}`. Without namespace: all of the card's entries |
+| `POST /v1/vectors/delete` `{"ids": [...]}` | Remove entries |
+| `GET /v1/vectors` | `{"vectors", "dimensions", "limit"}` |
+| `DELETE /v1/vectors` | Drop the card's store (e.g. to change embedding size) |
+
+Writes become searchable usually within a minute; a new store's first entries can take 2-3 minutes. `filter` isn't
+supported (Vectorize filters only fields indexed before the entries were added): use namespaces. While it's free for
+testing: `VECTORS_PER_CARD` entries per card, and this environment's share of the Free plan (`VECTOR_STORED_DIMS`,
+`VECTOR_QUERIES_PER_DAY`, `VECTOR_STORES`); over a limit the answer is `VECTOR_LIMIT` or `DAILY_LIMIT` (429). Stores of
+deleted cards are dropped every `VECTOR_RECONCILE_SECONDS`. Token: `CF_VECTORIZE_TOKEN` (Vectorize edit only).
+
 ## Settings
 
 `DATABASE_URL`, `REDIS_URL`, `CF_AI_ACCOUNT_ID`, `CF_AI_TOKEN` (from a hand-made Secret), optional
